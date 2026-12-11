@@ -313,6 +313,101 @@ func CloneLinkerGraph(
 	}
 }
 
+// Compute strongly-connected components of the file import graph. The result
+// maps each file in a cycle to a stable group ID (the minimum stable source
+// index in that component). Files that aren't in a cycle are omitted.
+func FindCyclicFileGroups(inputFiles []InputFile, reachableFiles []uint32) map[uint32]uint32 {
+	stableSourceIndices := make([]uint32, len(inputFiles))
+	for i, sourceIndex := range reachableFiles {
+		stableSourceIndices[sourceIndex] = uint32(i)
+	}
+	reachableSet := make(map[uint32]bool, len(reachableFiles))
+	for _, sourceIndex := range reachableFiles {
+		reachableSet[sourceIndex] = true
+	}
+
+	edges := make(map[uint32][]uint32, len(reachableFiles))
+	for _, sourceIndex := range reachableFiles {
+		repr, ok := inputFiles[sourceIndex].Repr.(*JSRepr)
+		if !ok {
+			continue
+		}
+
+		seen := make(map[uint32]bool)
+		for _, record := range repr.AST.ImportRecords {
+			// Only synchronous imports can participate in initialization cycles.
+			// Dynamic imports happen later at run-time and don't constrain the
+			// order in which modules are initialized.
+			if record.SourceIndex.IsValid() && record.Kind == ast.ImportStmt {
+				target := record.SourceIndex.GetIndex()
+				if target != sourceIndex && reachableSet[target] && !seen[target] {
+					seen[target] = true
+					edges[sourceIndex] = append(edges[sourceIndex], target)
+				}
+			}
+		}
+	}
+
+	// Tarjan's strongly-connected components algorithm
+	indices := make(map[uint32]uint32)
+	lowLinks := make(map[uint32]uint32)
+	onStack := make(map[uint32]bool)
+	stack := make([]uint32, 0, len(reachableFiles))
+	nextIndex := uint32(0)
+	membership := make(map[uint32]uint32)
+	var visit func(uint32)
+	visit = func(sourceIndex uint32) {
+		indices[sourceIndex] = nextIndex
+		lowLinks[sourceIndex] = nextIndex
+		nextIndex++
+		stack = append(stack, sourceIndex)
+		onStack[sourceIndex] = true
+
+		for _, otherSourceIndex := range edges[sourceIndex] {
+			if _, ok := indices[otherSourceIndex]; !ok {
+				visit(otherSourceIndex)
+				if lowLinks[otherSourceIndex] < lowLinks[sourceIndex] {
+					lowLinks[sourceIndex] = lowLinks[otherSourceIndex]
+				}
+			} else if onStack[otherSourceIndex] && indices[otherSourceIndex] < lowLinks[sourceIndex] {
+				lowLinks[sourceIndex] = indices[otherSourceIndex]
+			}
+		}
+
+		if lowLinks[sourceIndex] == indices[sourceIndex] {
+			var group []uint32
+			for {
+				n := len(stack) - 1
+				member := stack[n]
+				stack = stack[:n]
+				onStack[member] = false
+				group = append(group, member)
+				if member == sourceIndex {
+					break
+				}
+			}
+			if len(group) > 1 {
+				minStableIndex := stableSourceIndices[group[0]]
+				for _, member := range group {
+					if stableIndex := stableSourceIndices[member]; stableIndex < minStableIndex {
+						minStableIndex = stableIndex
+					}
+				}
+				for _, member := range group {
+					membership[member] = minStableIndex
+				}
+			}
+		}
+	}
+	for _, sourceIndex := range reachableFiles {
+		if _, ok := indices[sourceIndex]; !ok {
+			visit(sourceIndex)
+		}
+	}
+
+	return membership
+}
+
 // Prevent packages that depend on us from adding or removing entry points
 func (g *LinkerGraph) EntryPoints() []EntryPoint {
 	return g.entryPoints

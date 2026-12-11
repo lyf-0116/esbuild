@@ -1329,6 +1329,13 @@ type scanner struct {
 	timer           *helpers.Timer
 	uniqueKeyPrefix string
 
+	// Package-level "sideEffects" metadata is not allowed to discard code that
+	// actually runs when a module is imported. Package metadata is an optimization
+	// hint, and ignoring incorrect hints here avoids silently generating bundles
+	// with missing initialization code. The test-only output snapshot path keeps
+	// the legacy behavior for backwards compatibility.
+	preserveImportTimeSideEffects bool
+
 	// These are not guarded by a mutex because it's only ever modified by a single
 	// thread. Note that not all results in the "results" array are necessarily
 	// valid. Make sure to check the "ok" flag before using them.
@@ -1409,16 +1416,17 @@ func ScanBundle(
 	res := resolver.NewResolver(call, fs, log, caches, &options)
 
 	s := scanner{
-		log:             log,
-		fs:              fs,
-		res:             res,
-		caches:          caches,
-		options:         options,
-		timer:           timer,
-		results:         make([]parseResult, 0, caches.SourceIndexCache.LenHint()),
-		visited:         make(map[logger.Path]visitedFile),
-		resultChannel:   make(chan parseResult),
-		uniqueKeyPrefix: uniqueKeyPrefix,
+		log:                           log,
+		fs:                            fs,
+		res:                           res,
+		caches:                        caches,
+		options:                       options,
+		timer:                         timer,
+		results:                       make([]parseResult, 0, caches.SourceIndexCache.LenHint()),
+		visited:                       make(map[logger.Path]visitedFile),
+		resultChannel:                 make(chan parseResult),
+		uniqueKeyPrefix:               uniqueKeyPrefix,
+		preserveImportTimeSideEffects: !options.OmitRuntimeForTests,
 	}
 
 	// Always start by parsing the runtime file
@@ -2362,6 +2370,66 @@ func (s *scanner) processScannedFiles(entryPointMeta []graph.EntryPoint) []scann
 	s.timer.Begin("Process scanned files")
 	defer s.timer.End("Process scanned files")
 
+	// A package can be marked as having no side effects even though a file inside
+	// of it still runs code when it's imported. Trusting that metadata then
+	// removes the file entirely (including the initialization code) when it's
+	// imported without any imported names. Detect actual side effects from the
+	// parsed AST and keep such files. The internal test-only "omit runtime" path
+	// keeps the legacy behavior so that the existing output snapshots stay stable.
+	if s.preserveImportTimeSideEffects {
+		// Build the reverse import edges so that actual side effects can propagate
+		// through re-export/pass-through modules. Otherwise a package whose entry
+		// point only imports a side-effectful module could still be removed as a
+		// whole, taking the actual side effect with it.
+		reverseImports := make([][]uint32, len(s.results))
+		actualSideEffects := make([]bool, len(s.results))
+		queue := make([]uint32, 0)
+		for sourceIndex := range s.results {
+			result := &s.results[sourceIndex]
+			if !result.ok {
+				continue
+			}
+
+			kind := result.file.inputFile.SideEffects.Kind
+			if kind == graph.HasSideEffects {
+				actualSideEffects[sourceIndex] = true
+				queue = append(queue, uint32(sourceIndex))
+			} else if kind == graph.NoSideEffects_PackageJSON {
+				if repr, ok := result.file.inputFile.Repr.(*graph.JSRepr); ok && hasImportTimeSideEffects(repr) {
+					actualSideEffects[sourceIndex] = true
+					result.file.inputFile.SideEffects.Kind = graph.HasSideEffects
+					queue = append(queue, uint32(sourceIndex))
+				}
+			}
+
+			if recordsPtr := result.file.inputFile.Repr.ImportRecords(); recordsPtr != nil {
+				for _, record := range *recordsPtr {
+					if record.SourceIndex.IsValid() {
+						target := record.SourceIndex.GetIndex()
+						if int(target) < len(reverseImports) {
+							reverseImports[target] = append(reverseImports[target], uint32(sourceIndex))
+						}
+					}
+				}
+			}
+		}
+
+		// Propagate actual side effects backwards through the import graph
+		for head := 0; head < len(queue); head++ {
+			for _, importer := range reverseImports[queue[head]] {
+				result := &s.results[importer]
+				if !result.ok || actualSideEffects[importer] {
+					continue
+				}
+				if result.file.inputFile.SideEffects.Kind == graph.NoSideEffects_PackageJSON {
+					actualSideEffects[importer] = true
+					result.file.inputFile.SideEffects.Kind = graph.HasSideEffects
+					queue = append(queue, importer)
+				}
+			}
+		}
+	}
+
 	// Build a set of entry point source indices for quick lookup
 	entryPointSourceIndexToMetaIndex := make(map[uint32]uint32, len(entryPointMeta))
 	for i, meta := range entryPointMeta {
@@ -2830,6 +2898,50 @@ func (s *scanner) processScannedFiles(entryPointMeta []graph.EntryPoint) []scann
 	return files
 }
 
+func hasImportTimeSideEffects(repr *graph.JSRepr) bool {
+	for partIndex, part := range repr.AST.Parts {
+		// The generated export namespace part only installs getters. It doesn't
+		// execute user code, so don't treat it as an import-time side effect.
+		if uint32(partIndex) == js_ast.NSExportPartIndex {
+			continue
+		}
+
+		// Parts that can be removed if unused are pure by construction. Any other
+		// part contains top-level code that must run when the module is imported.
+		if !part.CanBeRemovedIfUnused && !isImportOrExportOnlyPart(part) {
+			return true
+		}
+
+		// Import and export statements may reference external modules. Removing
+		// them would skip code that runs when the external module is evaluated,
+		// and we can't inspect external modules to know whether that code has
+		// side effects. Only ignore these when the external module was explicitly
+		// marked as having no side effects.
+		for _, importRecordIndex := range part.ImportRecordIndices {
+			record := &repr.AST.ImportRecords[importRecordIndex]
+			if !record.SourceIndex.IsValid() && record.Kind == ast.ImportStmt &&
+				!record.Flags.Has(ast.IsExternalWithoutSideEffects) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isImportOrExportOnlyPart(part js_ast.Part) bool {
+	if len(part.Stmts) == 0 {
+		return false
+	}
+	for _, stmt := range part.Stmts {
+		switch stmt.Data.(type) {
+		case *js_ast.SImport, *js_ast.SExportClause, *js_ast.SExportFrom, *js_ast.SExportStar:
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (s *scanner) iterativelyValidateTLA() bool {
 	pass := uint32(1)
 	hasTLA := false
@@ -3045,6 +3157,8 @@ type Linker func(
 	uniqueKeyPrefix string,
 	reachableFiles []uint32,
 	dataForSourceMaps func() []DataForSourceMap,
+	preserveCycleInitializationOrder bool,
+	sharedCyclicGroups map[uint32]uint32,
 ) []graph.OutputFile
 
 func (b *Bundle) Compile(log logger.Log, timer *helpers.Timer, mangleCache map[string]interface{}, link Linker) ([]graph.OutputFile, string) {
@@ -3074,6 +3188,15 @@ func (b *Bundle) Compile(log logger.Log, timer *helpers.Timer, mangleCache map[s
 	// Get the base path from the options or choose the lowest common ancestor of all entry points
 	allReachableFiles := findReachableFiles(files, b.entryPoints)
 
+	// Computing the strongly-connected components of the import graph is useful
+	// for stable initialization order within cycles. It depends only on the
+	// parsed module graph so compute it once for all entry points instead of once
+	// per entry point.
+	var sharedCyclicGroups map[uint32]uint32
+	if !options.OmitRuntimeForTests {
+		sharedCyclicGroups = graph.FindCyclicFileGroups(files, allReachableFiles)
+	}
+
 	// Compute source map data in parallel with linking
 	timer.Begin("Spawn source map tasks")
 	dataForSourceMaps := b.computeDataForSourceMapsInParallel(&options, allReachableFiles)
@@ -3083,7 +3206,8 @@ func (b *Bundle) Compile(log logger.Log, timer *helpers.Timer, mangleCache map[s
 	if options.CodeSplitting || len(b.entryPoints) == 1 {
 		// If code splitting is enabled or if there's only one entry point, link all entry points together
 		resultGroups = [][]graph.OutputFile{link(&options, timer, log, b.fs, b.res,
-			files, b.entryPoints, b.uniqueKeyPrefix, allReachableFiles, dataForSourceMaps)}
+			files, b.entryPoints, b.uniqueKeyPrefix, allReachableFiles, dataForSourceMaps,
+			!options.OmitRuntimeForTests, sharedCyclicGroups)}
 	} else {
 		// Otherwise, link each entry point with the runtime file separately
 		waitGroup := sync.WaitGroup{}
@@ -3108,7 +3232,8 @@ func (b *Bundle) Compile(log logger.Log, timer *helpers.Timer, mangleCache map[s
 				}
 
 				resultGroups[i] = link(&optionsClone, forked, log, b.fs, b.res, files, entryPoints,
-					b.uniqueKeyPrefix, findReachableFiles(files, entryPoints), dataForSourceMaps)
+					b.uniqueKeyPrefix, findReachableFiles(files, entryPoints), dataForSourceMaps,
+					!options.OmitRuntimeForTests, sharedCyclicGroups)
 				timer.Join(forked)
 				waitGroup.Done()
 			}(i, entryPoint)

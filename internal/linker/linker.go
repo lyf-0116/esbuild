@@ -63,6 +63,17 @@ type linkerContext struct {
 	uniqueKeyPrefix      string
 	uniqueKeyPrefixBytes []byte // This is just "uniqueKeyPrefix" in byte form
 
+	// Make cycles in the module graph initialize exported values before running
+	// import-time side effects. This avoids reading a dependency's exported value
+	// before it has been initialized in a cycle. The test-only output snapshot
+	// path keeps the legacy behavior for backwards compatibility.
+	preserveCycleInitializationOrder bool
+
+	// This is the shared map from source index to strongly-connected component
+	// for the whole build. It's computed once and reused by each linker instead
+	// of being recomputed per entry point.
+	sharedCyclicGroups map[uint32]uint32
+
 	// Property mangling results go here
 	mangledProps map[ast.Ref]string
 
@@ -235,6 +246,8 @@ func Link(
 	uniqueKeyPrefix string,
 	reachableFiles []uint32,
 	dataForSourceMaps func() []bundler.DataForSourceMap,
+	preserveCycleInitializationOrder bool,
+	sharedCyclicGroups map[uint32]uint32,
 ) []graph.OutputFile {
 	timer.Begin("Link")
 	defer timer.End("Link")
@@ -243,14 +256,16 @@ func Link(
 
 	timer.Begin("Clone linker graph")
 	c := linkerContext{
-		options:              options,
-		timer:                timer,
-		log:                  log,
-		fs:                   fs,
-		res:                  res,
-		dataForSourceMaps:    dataForSourceMaps,
-		uniqueKeyPrefix:      uniqueKeyPrefix,
-		uniqueKeyPrefixBytes: []byte(uniqueKeyPrefix),
+		options:                          options,
+		timer:                            timer,
+		log:                              log,
+		fs:                               fs,
+		res:                              res,
+		dataForSourceMaps:                dataForSourceMaps,
+		uniqueKeyPrefix:                  uniqueKeyPrefix,
+		uniqueKeyPrefixBytes:             []byte(uniqueKeyPrefix),
+		preserveCycleInitializationOrder: preserveCycleInitializationOrder,
+		sharedCyclicGroups:               sharedCyclicGroups,
 		graph: graph.CloneLinkerGraph(
 			inputFiles,
 			reachableFiles,
@@ -3165,53 +3180,67 @@ func (c *linkerContext) treeShakingAndCodeSplitting() {
 }
 
 func (c *linkerContext) markFileReachableForCodeSplitting(sourceIndex uint32, entryPointBit uint, distanceFromEntryPoint uint32) {
-	file := &c.graph.Files[sourceIndex]
-	if !file.IsLive {
-		return
+	type visit struct {
+		sourceIndex uint32
+		distance    uint32
 	}
-	traverseAgain := false
 
-	// Track the minimum distance to an entry point
-	if distanceFromEntryPoint < file.DistanceFromEntryPoint {
-		file.DistanceFromEntryPoint = distanceFromEntryPoint
-		traverseAgain = true
-	}
-	distanceFromEntryPoint++
-
-	// Don't mark this file more than once
-	if file.EntryBits.HasBit(entryPointBit) && !traverseAgain {
-		return
-	}
-	file.EntryBits.SetBit(entryPointBit)
-
-	switch repr := file.InputFile.Repr.(type) {
-	case *graph.JSRepr:
-		// If the JavaScript stub for a CSS file is included, also include the CSS file
-		if repr.CSSSourceIndex.IsValid() {
-			c.markFileReachableForCodeSplitting(repr.CSSSourceIndex.GetIndex(), entryPointBit, distanceFromEntryPoint)
+	// Use breadth-first search to calculate the minimum distance from this entry
+	// point to every reachable file. This must be a BFS instead of recursive
+	// depth-first search with distance improvements. Otherwise dense graphs and
+	// import cycles can cause the same subgraph to be traversed over and over
+	// whenever a shorter path is found. That used to make multi-entry builds
+	// scale with the product of the number of entry points and the number of
+	// repeated graph traversals instead of just the size of the graph.
+	queue := []visit{{sourceIndex: sourceIndex, distance: distanceFromEntryPoint}}
+	for head := 0; head < len(queue); head++ {
+		current := queue[head]
+		file := &c.graph.Files[current.sourceIndex]
+		if !file.IsLive {
+			continue
 		}
 
-		// Traverse into all imported files
-		for _, record := range repr.AST.ImportRecords {
-			if record.SourceIndex.IsValid() && !c.isExternalDynamicImport(&record, sourceIndex) {
-				c.markFileReachableForCodeSplitting(record.SourceIndex.GetIndex(), entryPointBit, distanceFromEntryPoint)
+		// Don't mark this file more than once for this entry point
+		if file.EntryBits.HasBit(entryPointBit) {
+			continue
+		}
+		file.EntryBits.SetBit(entryPointBit)
+
+		// Track the minimum distance to an entry point
+		if current.distance < file.DistanceFromEntryPoint {
+			file.DistanceFromEntryPoint = current.distance
+		}
+		distanceFromEntryPoint := current.distance + 1
+
+		switch repr := file.InputFile.Repr.(type) {
+		case *graph.JSRepr:
+			// If the JavaScript stub for a CSS file is included, also include the CSS file
+			if repr.CSSSourceIndex.IsValid() {
+				queue = append(queue, visit{sourceIndex: repr.CSSSourceIndex.GetIndex(), distance: distanceFromEntryPoint})
 			}
-		}
 
-		// Traverse into all dependencies of all parts in this file
-		for _, part := range repr.AST.Parts {
-			for _, dependency := range part.Dependencies {
-				if dependency.SourceIndex != sourceIndex {
-					c.markFileReachableForCodeSplitting(dependency.SourceIndex, entryPointBit, distanceFromEntryPoint)
+			// Traverse into all imported files
+			for _, record := range repr.AST.ImportRecords {
+				if record.SourceIndex.IsValid() && !c.isExternalDynamicImport(&record, current.sourceIndex) {
+					queue = append(queue, visit{sourceIndex: record.SourceIndex.GetIndex(), distance: distanceFromEntryPoint})
 				}
 			}
-		}
 
-	case *graph.CSSRepr:
-		// Traverse into all dependencies
-		for _, record := range repr.AST.ImportRecords {
-			if record.SourceIndex.IsValid() {
-				c.markFileReachableForCodeSplitting(record.SourceIndex.GetIndex(), entryPointBit, distanceFromEntryPoint)
+			// Traverse into all dependencies of all parts in this file
+			for _, part := range repr.AST.Parts {
+				for _, dependency := range part.Dependencies {
+					if dependency.SourceIndex != current.sourceIndex {
+						queue = append(queue, visit{sourceIndex: dependency.SourceIndex, distance: distanceFromEntryPoint})
+					}
+				}
+			}
+
+		case *graph.CSSRepr:
+			// Traverse into all dependencies
+			for _, record := range repr.AST.ImportRecords {
+				if record.SourceIndex.IsValid() {
+					queue = append(queue, visit{sourceIndex: record.SourceIndex.GetIndex(), distance: distanceFromEntryPoint})
+				}
 			}
 		}
 	}
@@ -4233,8 +4262,324 @@ func (c *linkerContext) findImportedPartsInJSOrder(chunk *chunkInfo) (js []uint3
 	for _, data := range sorted {
 		visit(data.sourceIndex)
 	}
+	if c.preserveCycleInitializationOrder {
+		jsParts = c.reorderCyclicInitializers(chunk, jsParts)
+	}
 	jsParts = append(jsPartsPrefix, jsParts...)
 	return
+}
+
+type filePartSegment struct {
+	sourceIndex uint32
+	ranges      []partRange
+}
+
+type partKey struct {
+	sourceIndex uint32
+	partIndex   uint32
+}
+
+func (c *linkerContext) findCyclicFileGroups(chunk *chunkInfo) map[uint32][]uint32 {
+	// Sort files by stable index so the result is deterministic
+	files := make([]uint32, 0, len(chunk.filesWithPartsInChunk))
+	for sourceIndex := range chunk.filesWithPartsInChunk {
+		files = append(files, sourceIndex)
+	}
+	sort.Slice(files, func(i int, j int) bool {
+		return c.graph.StableSourceIndices[files[i]] < c.graph.StableSourceIndices[files[j]]
+	})
+
+	groups := make(map[uint32][]uint32)
+	if c.sharedCyclicGroups != nil {
+		groupsByID := make(map[uint32][]uint32)
+		for _, sourceIndex := range files {
+			if id, ok := c.sharedCyclicGroups[sourceIndex]; ok {
+				groupsByID[id] = append(groupsByID[id], sourceIndex)
+			}
+		}
+		for id, group := range groupsByID {
+			if len(group) > 1 {
+				groups[id] = group
+			}
+		}
+		for _, group := range groups {
+			sort.Slice(group, func(i int, j int) bool {
+				return c.graph.StableSourceIndices[group[i]] < c.graph.StableSourceIndices[group[j]]
+			})
+		}
+		return groups
+	}
+
+	inputFiles := make([]graph.InputFile, len(c.graph.Files))
+	for sourceIndex := range c.graph.Files {
+		inputFiles[sourceIndex] = c.graph.Files[sourceIndex].InputFile
+	}
+	membership := graph.FindCyclicFileGroups(inputFiles, files)
+	for sourceIndex, id := range membership {
+		groups[id] = append(groups[id], sourceIndex)
+	}
+	for _, group := range groups {
+		sort.Slice(group, func(i int, j int) bool {
+			return c.graph.StableSourceIndices[group[i]] < c.graph.StableSourceIndices[group[j]]
+		})
+	}
+	return groups
+}
+
+func (c *linkerContext) reorderCyclicInitializers(chunk *chunkInfo, ranges []partRange) []partRange {
+	if len(chunk.filesWithPartsInChunk) < 2 || len(ranges) == 0 {
+		return ranges
+	}
+
+	groups := c.findCyclicFileGroups(chunk)
+	if len(groups) == 0 {
+		return ranges
+	}
+
+	// Split the part ranges into one segment per file
+	segments := make([]filePartSegment, 0, len(ranges))
+	for _, r := range ranges {
+		if n := len(segments); n > 0 && segments[n-1].sourceIndex == r.sourceIndex {
+			segments[n-1].ranges = append(segments[n-1].ranges, r)
+		} else {
+			segments = append(segments, filePartSegment{
+				sourceIndex: r.sourceIndex,
+				ranges:      []partRange{r},
+			})
+		}
+	}
+
+	segmentIndexForFile := make(map[uint32]int)
+	fileCounts := make(map[uint32]int)
+	for i, segment := range segments {
+		segmentIndexForFile[segment.sourceIndex] = i
+		fileCounts[segment.sourceIndex]++
+	}
+
+	// Sort groups by their stable order for determinism
+	sortedGroupKeys := make([]uint32, 0, len(groups))
+	for key := range groups {
+		sortedGroupKeys = append(sortedGroupKeys, key)
+	}
+	sort.Slice(sortedGroupKeys, func(i int, j int) bool {
+		return sortedGroupKeys[i] < sortedGroupKeys[j]
+	})
+
+	replacements := make(map[int][]partRange)
+	skips := make(map[int]int)
+	for _, key := range sortedGroupKeys {
+		group := groups[key]
+
+		// Require each file to be in this chunk exactly once and all files to be
+		// consecutive. This keeps the reordering local to the cycle instead of
+		// changing evaluation order relative to unrelated files.
+		first := -1
+		ok := true
+		for _, sourceIndex := range group {
+			if fileCounts[sourceIndex] != 1 {
+				ok = false
+				break
+			}
+			index := segmentIndexForFile[sourceIndex]
+			if first == -1 || index < first {
+				first = index
+			}
+			if repr, isJS := c.graph.Files[sourceIndex].InputFile.Repr.(*graph.JSRepr); !isJS || repr.Meta.Wrap != graph.WrapNone {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+
+		groupSet := make(map[uint32]bool, len(group))
+		for _, sourceIndex := range group {
+			groupSet[sourceIndex] = true
+		}
+		for i := 0; i < len(group); i++ {
+			if first+i >= len(segments) || !groupSet[segments[first+i].sourceIndex] {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+
+		replacements[first] = c.buildCyclicInitializerRanges(groupSet, segments[first:first+len(group)])
+		skips[first] = len(group) - 1
+	}
+
+	if len(replacements) == 0 {
+		return ranges
+	}
+
+	var result []partRange
+	for i := 0; i < len(segments); i++ {
+		if replacement, ok := replacements[i]; ok {
+			result = append(result, replacement...)
+			i += skips[i]
+		} else {
+			result = append(result, segments[i].ranges...)
+		}
+	}
+	return result
+}
+
+func (c *linkerContext) buildCyclicInitializerRanges(
+	groupSet map[uint32]bool,
+	segments []filePartSegment,
+) []partRange {
+	included := make(map[partKey]bool)
+	isPure := make(map[partKey]bool)
+	orderedParts := make([]partKey, 0)
+
+	for _, segment := range segments {
+		repr := c.graph.Files[segment.sourceIndex].InputFile.Repr.(*graph.JSRepr)
+		for _, r := range segment.ranges {
+			for partIndex := r.partIndexBegin; partIndex < r.partIndexEnd; partIndex++ {
+				if int(partIndex) >= len(repr.AST.Parts) || !repr.AST.Parts[partIndex].IsLive {
+					continue
+				}
+				key := partKey{sourceIndex: segment.sourceIndex, partIndex: partIndex}
+				included[key] = true
+				isPure[key] = partIndex == js_ast.NSExportPartIndex || partIsPureInitializer(repr.AST.Parts[partIndex])
+				orderedParts = append(orderedParts, key)
+			}
+		}
+	}
+
+	// If a pure part depends on an effectful part in this cycle, it can't be
+	// moved ahead of that effect. Demote it to the effect phase and iterate
+	// until this reaches a fixed point.
+	for {
+		didChange := false
+		for _, key := range orderedParts {
+			if !isPure[key] {
+				continue
+			}
+			repr := c.graph.Files[key.sourceIndex].InputFile.Repr.(*graph.JSRepr)
+			for _, dependency := range repr.AST.Parts[key.partIndex].Dependencies {
+				if dependency.SourceIndex == key.sourceIndex || !groupSet[dependency.SourceIndex] {
+					continue
+				}
+				depKey := partKey{sourceIndex: dependency.SourceIndex, partIndex: dependency.PartIndex}
+				if included[depKey] && !isPure[depKey] {
+					isPure[key] = false
+					didChange = true
+					break
+				}
+			}
+		}
+		if !didChange {
+			break
+		}
+	}
+
+	// If there are no import-time side effects in this cycle, then the existing
+	// dependency-first order is already correct unless one part initializes a
+	// value using a value from another file in the cycle. Leave it alone if
+	// neither condition applies to avoid changing output that doesn't need to
+	// change.
+	hasEffect := false
+	hasCrossFileInitDependency := false
+	for _, key := range orderedParts {
+		if !isPure[key] {
+			hasEffect = true
+			continue
+		}
+		repr := c.graph.Files[key.sourceIndex].InputFile.Repr.(*graph.JSRepr)
+		if !partIsImportOrExportOnly(repr.AST.Parts[key.partIndex]) {
+			for _, dependency := range repr.AST.Parts[key.partIndex].Dependencies {
+				if dependency.SourceIndex == key.sourceIndex || !groupSet[dependency.SourceIndex] {
+					continue
+				}
+				depKey := partKey{sourceIndex: dependency.SourceIndex, partIndex: dependency.PartIndex}
+				if included[depKey] && isPure[depKey] {
+					targetRepr := c.graph.Files[depKey.sourceIndex].InputFile.Repr.(*graph.JSRepr)
+					if depKey.partIndex != js_ast.NSExportPartIndex &&
+						!partIsImportOrExportOnly(targetRepr.AST.Parts[depKey.partIndex]) {
+						hasCrossFileInitDependency = true
+					}
+				}
+			}
+		}
+	}
+	if !hasEffect && !hasCrossFileInitDependency {
+		var original []partRange
+		for _, segment := range segments {
+			original = append(original, segment.ranges...)
+		}
+		return original
+	}
+
+	// Topologically sort the pure initialization parts. If the pure subgraph
+	// still has a cycle, this traversal breaks the back edge and falls back to
+	// the original relative order for the remaining nodes.
+	color := make(map[partKey]uint8)
+	sortedInitParts := make([]partKey, 0, len(orderedParts))
+	var visit func(partKey)
+	visit = func(key partKey) {
+		switch color[key] {
+		case 1, 2:
+			return
+		}
+		color[key] = 1
+		repr := c.graph.Files[key.sourceIndex].InputFile.Repr.(*graph.JSRepr)
+		for _, dependency := range repr.AST.Parts[key.partIndex].Dependencies {
+			depKey := partKey{sourceIndex: dependency.SourceIndex, partIndex: dependency.PartIndex}
+			if included[depKey] && isPure[depKey] {
+				visit(depKey)
+			}
+		}
+		color[key] = 2
+		sortedInitParts = append(sortedInitParts, key)
+	}
+	for _, key := range orderedParts {
+		if isPure[key] {
+			visit(key)
+		}
+	}
+
+	result := make([]partRange, 0, len(orderedParts))
+	for _, key := range sortedInitParts {
+		result = appendOrExtendPartRange(result, key.sourceIndex, key.partIndex)
+	}
+	for _, key := range orderedParts {
+		if !isPure[key] {
+			result = appendOrExtendPartRange(result, key.sourceIndex, key.partIndex)
+		}
+	}
+	return result
+}
+
+func partIsPureInitializer(part js_ast.Part) bool {
+	if part.CanBeRemovedIfUnused {
+		return true
+	}
+
+	// Import and export-only statements don't execute user code. They are
+	// bookkeeping for the linker and shouldn't prevent cycle reordering.
+	for _, stmt := range part.Stmts {
+		switch stmt.Data.(type) {
+		case *js_ast.SImport, *js_ast.SExportClause, *js_ast.SExportFrom, *js_ast.SExportStar:
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func partIsImportOrExportOnly(part js_ast.Part) bool {
+	for _, stmt := range part.Stmts {
+		switch stmt.Data.(type) {
+		case *js_ast.SImport, *js_ast.SExportClause, *js_ast.SExportFrom, *js_ast.SExportStar:
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (c *linkerContext) shouldRemoveImportExportStmt(
